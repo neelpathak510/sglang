@@ -112,6 +112,16 @@ from sglang.srt.entrypoints.openai.responses_tools.beam import (
     ResponseToolChoiceError,
 )
 from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
+from sglang.srt.entrypoints.openai.responses_truncation import (
+    ResponsesContextLengthError,
+    context_length_error,
+    drop_oldest_chat_item,
+    drop_oldest_harmony_item,
+    drop_oldest_input_item,
+    prompt_token_budget,
+    prompt_token_count,
+    truncation_strategy,
+)
 from sglang.srt.entrypoints.openai.serving_base import request_chat_template_error
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
@@ -882,6 +892,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(str(e))
         except _ReplayedCallError as e:
             return self.create_error_response(str(e), param="input")
+        except ResponsesContextLengthError as e:
+            return self.create_error_response(str(e), param="input")
         except ResponseToolChoiceError as e:
             return self.create_error_response(str(e), param="tool_choice")
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
@@ -995,7 +1007,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             persist = self.enable_response_store and bool(request.store)
             if persist:
                 if self.use_harmony:
-                    self.msg_store[request.request_id] = messages[2:]
+                    stored = request._full_harmony_prompt_messages or messages
+                    self.msg_store[request.request_id] = stored[2:]
                 else:
                     async with self.response_store_lock:
                         if not self._is_response_id_active(request.request_id):
@@ -1217,6 +1230,32 @@ class OpenAIServingResponses(OpenAIServingChat):
                 )
             )
 
+        processed_messages, engine_prompt = self._render_responses_chat_prompt(
+            request,
+            messages,
+            native=native,
+            hidden_tool_names=hidden_tool_names,
+        )
+        processed_messages, engine_prompt = self._fit_responses_chat_prompt(
+            request,
+            messages,
+            processed_messages,
+            engine_prompt,
+            native=native,
+            hidden_tool_names=hidden_tool_names,
+        )
+        request_prompts = [engine_prompt]
+        engine_prompts = [engine_prompt]
+        return messages, request_prompts, engine_prompts, processed_messages
+
+    def _render_responses_chat_prompt(
+        self,
+        request: ResponsesRequest,
+        messages: list,
+        *,
+        native: bool,
+        hidden_tool_names: Optional[set[str]],
+    ):
         chat_template_kwargs = request.chat_template_kwargs
         if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
             # Let Chat resolve the toggle from the original thinking inputs.
@@ -1307,10 +1346,95 @@ class OpenAIServingResponses(OpenAIServingChat):
             request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
-        request_prompts = [engine_prompt]
-        engine_prompts = [engine_prompt]
+        return processed_messages, engine_prompt
 
-        return messages, request_prompts, engine_prompts, processed_messages
+    def _responses_prompt_budget(self, request: ResponsesRequest) -> Optional[int]:
+        manager = self.tokenizer_manager
+        return prompt_token_budget(
+            max_req_len=manager.max_req_len,
+            max_req_input_len=manager.max_req_input_len,
+            max_output_tokens=request.max_output_tokens,
+            num_reserved_tokens=manager.num_reserved_tokens or 0,
+        )
+
+    def _responses_engine_prompt_len(
+        self, engine_prompt: Any, processed_messages: Optional[MessageProcessingResult]
+    ) -> int:
+        return prompt_token_count(
+            engine_prompt,
+            processed_prompt_ids=(
+                processed_messages.prompt_ids
+                if processed_messages is not None
+                else None
+            ),
+            processed_prompt=(
+                processed_messages.prompt if processed_messages is not None else None
+            ),
+            tokenizer=self.tokenizer_manager.tokenizer,
+        )
+
+    def _fit_responses_chat_prompt(
+        self,
+        request: ResponsesRequest,
+        messages: list,
+        processed_messages: MessageProcessingResult,
+        engine_prompt: Any,
+        *,
+        native: bool,
+        hidden_tool_names: Optional[set[str]],
+    ):
+        budget = self._responses_prompt_budget(request)
+        if budget is None:
+            return processed_messages, engine_prompt
+        strategy = truncation_strategy(request.truncation)
+        prompt_tokens = self._responses_engine_prompt_len(
+            engine_prompt, processed_messages
+        )
+        dropped = False
+        history = None
+        if native and prompt_tokens > budget and strategy == "auto":
+            history = list(self._response_input_history(request))
+        try:
+            while prompt_tokens > budget:
+                if strategy != "auto":
+                    raise context_length_error(
+                        prompt_tokens=prompt_tokens,
+                        budget=budget,
+                        max_req_len=self.tokenizer_manager.max_req_len,
+                        strategy=strategy,
+                        dropped=False,
+                    )
+                if native:
+                    if history is None or not drop_oldest_input_item(history):
+                        raise context_length_error(
+                            prompt_tokens=prompt_tokens,
+                            budget=budget,
+                            max_req_len=self.tokenizer_manager.max_req_len,
+                            strategy=strategy,
+                            dropped=dropped,
+                        )
+                    request._render_input_history = history
+                elif not drop_oldest_chat_item(messages):
+                    raise context_length_error(
+                        prompt_tokens=prompt_tokens,
+                        budget=budget,
+                        max_req_len=self.tokenizer_manager.max_req_len,
+                        strategy=strategy,
+                        dropped=dropped,
+                    )
+                dropped = True
+                processed_messages, engine_prompt = self._render_responses_chat_prompt(
+                    request,
+                    messages,
+                    native=native,
+                    hidden_tool_names=hidden_tool_names,
+                )
+                prompt_tokens = self._responses_engine_prompt_len(
+                    engine_prompt, processed_messages
+                )
+        finally:
+            request._render_input_history = None
+        return processed_messages, engine_prompt
 
     def _make_request_with_harmony(
         self,
@@ -1332,9 +1456,59 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "use tool_choice='auto'."
             )
         messages = self._construct_input_messages_with_harmony(request, prev_response)
+        request._full_harmony_prompt_messages = list(messages)
         prompt_token_ids = render_for_completion(messages)
-        engine_prompt = prompt_token_ids
-        return messages, [prompt_token_ids], [engine_prompt]
+        messages, prompt_token_ids = self._fit_harmony_prompt(
+            request, messages, prompt_token_ids
+        )
+        request._harmony_kept_count = len(messages)
+        return messages, [prompt_token_ids], [prompt_token_ids]
+
+    def _fit_harmony_prompt(
+        self,
+        request: ResponsesRequest,
+        messages: list,
+        prompt_token_ids: list[int],
+    ):
+        budget = self._responses_prompt_budget(request)
+        if budget is None:
+            return messages, prompt_token_ids
+        strategy = truncation_strategy(request.truncation)
+        dropped = False
+        prompt_tokens = len(prompt_token_ids)
+        while prompt_tokens > budget:
+            if strategy != "auto":
+                raise context_length_error(
+                    prompt_tokens=prompt_tokens,
+                    budget=budget,
+                    max_req_len=self.tokenizer_manager.max_req_len,
+                    strategy=strategy,
+                    dropped=False,
+                )
+            if not drop_oldest_harmony_item(messages):
+                raise context_length_error(
+                    prompt_tokens=prompt_tokens,
+                    budget=budget,
+                    max_req_len=self.tokenizer_manager.max_req_len,
+                    strategy=strategy,
+                    dropped=dropped,
+                )
+            dropped = True
+            prompt_token_ids = render_for_completion(messages)
+            prompt_tokens = len(prompt_token_ids)
+        return messages, prompt_token_ids
+
+    def _harmony_store_messages(self, request: ResponsesRequest, context) -> list:
+        kept_count = request._harmony_kept_count
+        full = request._full_harmony_prompt_messages
+        if kept_count is None or full is None:
+            if isinstance(context, StreamingHarmonyContext):
+                return self.msg_store.get(request.request_id, []) + context.messages
+            return context.messages[2:]
+        new_outputs = context.messages[kept_count:]
+        if isinstance(context, StreamingHarmonyContext):
+            return self.msg_store.get(request.request_id, []) + new_outputs
+        return full[2:] + new_outputs
 
     @staticmethod
     def _build_response(
@@ -1516,10 +1690,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if stored_response is None or stored_response.status != "cancelled":
                     self.response_store[response.id] = response
                     if self.use_harmony:
-                        self.msg_store[response.id] = (
-                            self.msg_store.get(response.id, []) + context.messages
-                            if isinstance(context, StreamingHarmonyContext)
-                            else context.messages[2:]
+                        self.msg_store[response.id] = self._harmony_store_messages(
+                            request, context
                         )
                     else:
                         self._store_history(request, response.output)
@@ -2067,8 +2239,15 @@ class OpenAIServingResponses(OpenAIServingChat):
         """Render the request's own wire form into `chat_request`, whose tools and
         choice become the ones the history has loaded."""
         choice = request.effective_tool_choice()
-        history = self._response_input_history(request)
-        stored = len(self.msg_store.get(request.previous_response_id) or [])
+        full_history = self._response_input_history(request)
+        history = (
+            list(request._render_input_history)
+            if request._render_input_history is not None
+            else full_history
+        )
+        stored_full = len(self.msg_store.get(request.previous_response_id) or [])
+        dropped = max(0, len(full_history) - len(history))
+        stored = max(0, stored_full - dropped)
         calls = self.call_store.get(request.previous_response_id) or {}
         items, history_indices = [], []
         for index, item in enumerate(history):
@@ -2094,13 +2273,17 @@ class OpenAIServingResponses(OpenAIServingChat):
             body=body,
             resolved_input_prefix=resolved_prefix,
         )
-        canonical = list(history)
-        for input_index, tools in prompt.resolved_search_results.items():
-            index = history_indices[input_index]
-            item = dict(canonical[index])
-            item["tools"] = tools
-            canonical[index] = item
-        request._continued = canonical, calls
+        if request._continued is None:
+            if request._render_input_history is None:
+                canonical = list(history)
+                for input_index, tools in prompt.resolved_search_results.items():
+                    index = history_indices[input_index]
+                    item = dict(canonical[index])
+                    item["tools"] = tools
+                    canonical[index] = item
+                request._continued = canonical, calls
+            else:
+                request._continued = list(full_history), calls
         replay_error = self._stored_calls_error(calls, prompt)
         if replay_error is not None:
             raise _ReplayedCallError(replay_error)
@@ -4300,7 +4483,14 @@ class OpenAIServingResponses(OpenAIServingChat):
             )
         if isinstance(e, ResponseToolChoiceError):
             return self.create_error_response(str(e), param="tool_choice")
-        if isinstance(e, (_ReplayedCallError, _MediaInputValidationError)):
+        if isinstance(
+            e,
+            (
+                _ReplayedCallError,
+                _MediaInputValidationError,
+                ResponsesContextLengthError,
+            ),
+        ):
             return self.create_error_response(str(e), param="input")
         logger.exception("Request %s: built-in web tools failed", request.request_id)
         return self.create_error_response(str(e))

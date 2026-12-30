@@ -2227,6 +2227,11 @@ class ResponsesRequest(PDRoutingFields):
     _answer_or_tools_constrained: bool = PrivateAttr(default=False)
     _enable_thinking_from_effort: bool = PrivateAttr(default=False)
     _inline_reasoning_open: bool = PrivateAttr(default=False)
+    # Render-only history after truncation=auto dropped older items; store keeps
+    # the original conversation.
+    _render_input_history: Optional[list] = PrivateAttr(default=None)
+    _full_harmony_prompt_messages: Optional[list] = PrivateAttr(default=None)
+    _harmony_kept_count: Optional[int] = PrivateAttr(default=None)
 
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False

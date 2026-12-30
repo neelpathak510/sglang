@@ -69,7 +69,7 @@ from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 class RequestChatTemplateTrustTestCase(CustomTestCase):
@@ -2155,6 +2155,247 @@ def test_unservable_web_tool_requests_fail_before_any_turn():
         assert response.status_code == 400, hint
         assert hint in meteorjson.loads(response.body)["error"]["message"], hint
         serving.tokenizer_manager.generate_request.assert_not_called()
+
+
+def _chat_template_serving(*, max_req_len=40, max_req_input_len=35):
+    """Jinja chat path whose prompt length is 10 tokens per rendered message."""
+    serving = make_serving()
+    serving.use_harmony = False
+    serving.default_chat_template_kwargs = {}
+    serving.template_manager.chat_template_name = None
+    serving.template_manager.jinja_template_content_format = "string"
+    serving.reasoning_parser = None
+    serving.tool_call_parser = None
+    serving.tokenizer_manager.max_req_len = max_req_len
+    serving.tokenizer_manager.max_req_input_len = max_req_input_len
+    serving.tokenizer_manager.num_reserved_tokens = 0
+    serving.tokenizer_manager.allow_auto_truncate = False
+
+    def apply_chat_template(messages, tokenize=True, **kwargs):
+        n = 10 * len(messages) + 1
+        if tokenize:
+            return list(range(n))
+        return "x" * n
+
+    tokenizer = serving.tokenizer_manager.tokenizer
+    tokenizer.apply_chat_template.side_effect = apply_chat_template
+    tokenizer.encode.side_effect = lambda text, **kwargs: list(
+        range(len(text) if isinstance(text, str) else 3)
+    )
+    tokenizer.decode.side_effect = lambda ids, **kwargs: "x" * len(ids)
+
+    async def generate(*args, **kwargs):
+        yield engine_chunk("ok", finish=True)
+
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate)
+    serving.tokenizer_manager.abort_request = Mock()
+    return serving
+
+
+def _harmony_serving(*, max_req_len=180, max_req_input_len=170):
+    serving = make_serving()
+    serving.use_harmony = True
+    serving.default_chat_template_kwargs = {}
+    serving.reasoning_parser = None
+    serving.tool_call_parser = None
+    serving.tokenizer_manager.max_req_len = max_req_len
+    serving.tokenizer_manager.max_req_input_len = max_req_input_len
+    serving.tokenizer_manager.num_reserved_tokens = 0
+    serving.tokenizer_manager.allow_auto_truncate = False
+
+    async def generate(*args, **kwargs):
+        chunk = engine_chunk("ok", finish=True)
+        chunk["output_ids"] = get_encoding().render_conversation(
+            Conversation.from_messages(
+                [
+                    Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel(
+                        "final"
+                    )
+                ]
+            )
+        )
+        chunk["meta_info"]["completion_tokens"] = len(chunk["output_ids"])
+        yield chunk
+
+    serving.tokenizer_manager.generate_request = Mock(side_effect=generate)
+    serving.tokenizer_manager.abort_request = Mock()
+    return serving
+
+
+def _message_texts(messages):
+    texts = []
+    for message in messages:
+        if isinstance(message, dict):
+            content = message.get("content")
+            texts.append(content if isinstance(content, str) else str(content))
+        else:
+            texts.append(str(message))
+    return texts
+
+
+class ResponsesTruncationTestCase(CustomTestCase):
+    """Per-request Responses truncation drops oldest items or rejects overflow."""
+
+    def test_chat_auto_drops_oldest_items_keeps_instructions_and_latest(self):
+        serving = _chat_template_serving()
+        request = ResponsesRequest(
+            model="x",
+            instructions="You are ZEBRA-7.",
+            input=[
+                {"role": "user", "content": "OLDEST_FILLER"},
+                {"role": "user", "content": "MIDDLE_FILLER"},
+                {"role": "user", "content": "LATEST_QUESTION"},
+            ],
+            truncation="auto",
+            max_output_tokens=5,
+            store=False,
+        )
+        messages, _, engine_prompts, _ = asyncio.run(
+            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
+        )
+        texts = _message_texts(messages)
+        self.assertTrue(any("ZEBRA-7" in text for text in texts))
+        self.assertTrue(any("LATEST_QUESTION" in text for text in texts))
+        self.assertFalse(any("OLDEST_FILLER" in text for text in texts))
+        self.assertLessEqual(len(engine_prompts[0]), 35)
+
+    def test_chat_disabled_rejects_overflow_even_with_server_auto_truncate(self):
+        serving = _chat_template_serving()
+        serving.tokenizer_manager.allow_auto_truncate = True
+        request = ResponsesRequest(
+            model="x",
+            instructions="You are ZEBRA-7.",
+            input=[
+                {"role": "user", "content": "OLDEST_FILLER"},
+                {"role": "user", "content": "MIDDLE_FILLER"},
+                {"role": "user", "content": "LATEST_QUESTION"},
+            ],
+            truncation="disabled",
+            max_output_tokens=5,
+            store=False,
+        )
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        error = meteorjson.loads(response.body)["error"]
+        self.assertIn("truncation", error["message"].lower())
+        self.assertEqual(serving.tokenizer_manager.generate_request.call_count, 0)
+
+    def test_chat_auto_drops_previous_response_history(self):
+        serving = _chat_template_serving(max_req_len=4096, max_req_input_len=4090)
+        serving.enable_response_store = True
+
+        async def run():
+            first = await serving.create_responses(
+                ResponsesRequest(
+                    model="x",
+                    input=[
+                        {"role": "user", "content": "OLDEST_FILLER"},
+                        {"role": "assistant", "content": "noted"},
+                    ],
+                    store=True,
+                )
+            )
+            serving.tokenizer_manager.max_req_len = 40
+            serving.tokenizer_manager.max_req_input_len = 35
+            second = ResponsesRequest(
+                model="x",
+                previous_response_id=first.id,
+                input="LATEST_QUESTION",
+                truncation="auto",
+                max_output_tokens=5,
+                store=False,
+            )
+            messages, _, _, _ = await serving._make_request(
+                second, first, serving.tokenizer_manager.tokenizer
+            )
+            return messages
+
+        messages = asyncio.run(run())
+        texts = _message_texts(messages)
+        self.assertTrue(any("LATEST_QUESTION" in text for text in texts))
+        self.assertFalse(any("OLDEST_FILLER" in text for text in texts))
+
+    def test_chat_auto_echoes_applied_strategy(self):
+        serving = _chat_template_serving()
+        request = ResponsesRequest(
+            model="x",
+            instructions="You are ZEBRA-7.",
+            input=[
+                {"role": "user", "content": "OLDEST_FILLER"},
+                {"role": "user", "content": "MIDDLE_FILLER"},
+                {"role": "user", "content": "LATEST_QUESTION"},
+            ],
+            truncation="auto",
+            max_output_tokens=5,
+            store=False,
+        )
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(response.truncation, "auto")
+        rendered = (
+            serving.tokenizer_manager.tokenizer.apply_chat_template.call_args.args[0]
+        )
+        texts = _message_texts(rendered)
+        self.assertTrue(any("LATEST_QUESTION" in text for text in texts))
+        self.assertFalse(any("OLDEST_FILLER" in text for text in texts))
+
+    def test_harmony_auto_drops_oldest_items_keeps_instructions_and_latest(self):
+        serving = _harmony_serving()
+        request = ResponsesRequest(
+            model="x",
+            instructions="You are ZEBRA-7.",
+            input=[
+                {"role": "user", "content": "OLDEST_FILLER " + "AAAA " * 20},
+                {"role": "user", "content": "MIDDLE_FILLER " + "BBBB " * 20},
+                {"role": "user", "content": "LATEST_QUESTION"},
+            ],
+            truncation="auto",
+            max_output_tokens=8,
+            store=False,
+        )
+        messages, _, engine_prompts = serving._make_request_with_harmony(request, None)
+        decoded = get_encoding().decode(engine_prompts[0])
+        self.assertIn("ZEBRA-7", decoded)
+        self.assertIn("LATEST_QUESTION", decoded)
+        self.assertNotIn("OLDEST_FILLER", decoded)
+        self.assertLessEqual(len(engine_prompts[0]), 170)
+        self.assertGreaterEqual(len(messages), 3)
+
+    def test_harmony_disabled_rejects_overflow_even_with_server_auto_truncate(self):
+        serving = _harmony_serving()
+        serving.tokenizer_manager.allow_auto_truncate = True
+        request = ResponsesRequest(
+            model="x",
+            instructions="You are ZEBRA-7.",
+            input=[
+                {"role": "user", "content": "OLDEST_FILLER " + "AAAA " * 20},
+                {"role": "user", "content": "MIDDLE_FILLER " + "BBBB " * 20},
+                {"role": "user", "content": "LATEST_QUESTION"},
+            ],
+            truncation="disabled",
+            max_output_tokens=8,
+            store=False,
+        )
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        error = meteorjson.loads(response.body)["error"]
+        self.assertIn("truncation", error["message"].lower())
+        self.assertEqual(serving.tokenizer_manager.generate_request.call_count, 0)
+
+    def test_auto_returns_400_when_mandatory_items_cannot_fit(self):
+        serving = _chat_template_serving(max_req_len=15, max_req_input_len=12)
+        request = ResponsesRequest(
+            model="x",
+            instructions="You are ZEBRA-7.",
+            input="LATEST_QUESTION",
+            truncation="auto",
+            max_output_tokens=5,
+            store=False,
+        )
+        response = asyncio.run(serving.create_responses(request))
+        self.assertEqual(response.status_code, 400)
+        error = meteorjson.loads(response.body)["error"]
+        self.assertIn("context", error["message"].lower())
+        self.assertEqual(serving.tokenizer_manager.generate_request.call_count, 0)
 
 
 if __name__ == "__main__":
